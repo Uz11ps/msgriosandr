@@ -872,8 +872,31 @@ app.get('/api/chats/:chatId/messages', authMiddleware, async (req, res) => {
 const userSockets = new Map();
 
 io.use((socket, next) => {
-  const token = socket.handshake.auth.token;
-  console.log(`[DEBUG] Socket Auth attempt with token: ${token}`);
+  // Пробуем получить токен из разных источников:
+  // 1. socket.handshake.auth.token (для Android/Flutter с setAuth)
+  // 2. socket.handshake.query.token (для iOS Swift с connectParams)
+  // 3. Authorization header (для iOS Swift с extraHeaders)
+  let token = socket.handshake.auth?.token;
+  
+  if (!token) {
+    // Пробуем из query параметров (connectParams в Swift)
+    token = socket.handshake.query?.token;
+    if (typeof token === 'object' && token.length > 0) {
+      token = token[0];
+    }
+  }
+  
+  if (!token) {
+    // Пробуем из заголовка Authorization
+    const authHeader = socket.handshake.headers?.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      token = authHeader.substring(7);
+    }
+  }
+  
+  console.log(`[DEBUG] Socket Auth attempt - auth.token: ${socket.handshake.auth?.token}, query.token: ${socket.handshake.query?.token}, authHeader: ${socket.handshake.headers?.authorization}`);
+  console.log(`[DEBUG] Socket Auth attempt with token: ${token ? token.substring(0, 20) + '...' : 'none'}`);
+  
   if (token) {
     jwt.verify(token, JWT_SECRET, (err, decoded) => {
       if (err) {
@@ -885,15 +908,23 @@ io.use((socket, next) => {
       next();
     });
   } else {
-    console.error(`[ERROR] Socket Auth error: No token provided`);
+    console.error(`[ERROR] Socket Auth error: No token provided in auth, query, or headers`);
     next(new Error('Auth error'));
   }
 });
 
 io.on('connection', (socket) => {
-  console.log(`[DEBUG] User connected: ${socket.userId}`);
-  userSockets.set(socket.userId, socket.id);
+  console.log(`[DEBUG] User connected: userId=${socket.userId}, socketId=${socket.id}`);
+  userSockets.set(String(socket.userId), socket.id);
   socket.join(String(socket.userId));
+  console.log(`[DEBUG] Updated userSockets map, total entries: ${userSockets.size}`);
+
+  // Логируем все входящие события для отладки
+  socket.onAny((eventName, ...args) => {
+    if (eventName !== 'ping' && eventName !== 'pong') {
+      console.log(`[DEBUG] 📨 Received event: ${eventName}, args:`, JSON.stringify(args));
+    }
+  });
 
   socket.on('join_chat', (chatId) => {
     socket.join(chatId);
@@ -933,14 +964,79 @@ io.on('connection', (socket) => {
 
   socket.on('call_user', (data) => {
     const { to, channelName, type } = data;
-    const targetSocketId = userSockets.get(to);
+    console.log(`[DEBUG] call_user event: from=${socket.userId}, to=${to}, channelName=${channelName}, type=${type}`);
+    const targetSocketId = userSockets.get(String(to));
+    console.log(`[DEBUG] Target socketId for user ${to}: ${targetSocketId}`);
+    console.log(`[DEBUG] Current userSockets keys: ${Array.from(userSockets.keys()).join(', ')}`);
     if (targetSocketId) {
       io.to(targetSocketId).emit('incoming_call', {
         from: socket.userId,
         channelName,
         type
       });
+      console.log(`[DEBUG] ✅ Sent incoming_call to user ${to} (socketId=${targetSocketId})`);
+    } else {
+      console.log(`[DEBUG] ⚠️ User ${to} not connected, cannot send incoming_call`);
     }
+  });
+
+  socket.on('call_accepted', (data) => {
+    const { chatId, from } = data;
+    console.log(`[DEBUG] ========== CALL ACCEPTED EVENT ==========`);
+    console.log(`[DEBUG] Call accepted: chatId=${chatId}, from=${from}, acceptor socketId=${socket.id}, acceptor userId=${socket.userId}`);
+    console.log(`[DEBUG] Current userSockets map:`, Array.from(userSockets.entries()).map(([k, v]) => `${k}:${v}`).join(', '));
+    
+    // Уведомляем инициатора звонка о том, что звонок принят
+    // Находим всех участников чата и отправляем событие
+    db.get('SELECT * FROM chats WHERE id = ?', [chatId]).then(chat => {
+      if (chat) {
+        const participants = JSON.parse(chat.participants);
+        console.log(`[DEBUG] Chat participants: ${participants.join(', ')}`);
+        console.log(`[DEBUG] User who accepted (from): ${from}`);
+        console.log(`[DEBUG] Acceptor userId (socket.userId): ${socket.userId}`);
+        
+        let sentCount = 0;
+        participants.forEach(userId => {
+          const userIdStr = String(userId);
+          const fromStr = String(from);
+          console.log(`[DEBUG] Checking participant: ${userIdStr}, from: ${fromStr}, match: ${userIdStr !== fromStr}`);
+          
+          if (userIdStr !== fromStr) { // Не отправляем тому, кто принял
+            const targetSocketId = userSockets.get(userIdStr);
+            console.log(`[DEBUG] Sending call_accepted to userId=${userIdStr}, socketId=${targetSocketId}`);
+            if (targetSocketId) {
+              const eventData = { chatId, from };
+              console.log(`[DEBUG] Emitting call_accepted event:`, JSON.stringify(eventData));
+              console.log(`[DEBUG] Sending to socketId=${targetSocketId} via io.to()`);
+              
+              // Отправляем событие напрямую на сокет
+              const targetSocket = io.sockets.sockets.get(targetSocketId);
+              if (targetSocket) {
+                targetSocket.emit('call_accepted', eventData);
+                console.log(`[DEBUG] ✅ Sent call_accepted event directly to userId=${userIdStr} (socketId=${targetSocketId})`);
+              } else {
+                // Fallback: используем io.to()
+                io.to(targetSocketId).emit('call_accepted', eventData);
+                console.log(`[DEBUG] ✅ Sent call_accepted event via io.to() to userId=${userIdStr} (socketId=${targetSocketId})`);
+              }
+              sentCount++;
+            } else {
+              console.log(`[DEBUG] ⚠️ User ${userIdStr} not connected (no socketId in userSockets map)`);
+              console.log(`[DEBUG] Available socketIds: ${Array.from(userSockets.values()).join(', ')}`);
+            }
+          } else {
+            console.log(`[DEBUG] Skipping ${userIdStr} (this is the user who accepted)`);
+          }
+        });
+        console.log(`[DEBUG] Total call_accepted events sent: ${sentCount}`);
+        console.log(`[DEBUG] ==========================================`);
+      } else {
+        console.error(`[ERROR] Chat ${chatId} not found`);
+      }
+    }).catch(e => {
+      console.error(`[ERROR] Error handling call_accepted: ${e.message}`);
+      console.error(`[ERROR] Stack:`, e.stack);
+    });
   });
 
   socket.on('group_call', (data) => {
@@ -960,6 +1056,11 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
+    console.log(`[DEBUG] User disconnected: userId=${socket.userId}, socketId=${socket.id}`);
+    if (socket.userId) {
+      userSockets.delete(String(socket.userId));
+      console.log(`[DEBUG] Removed user from userSockets map, remaining entries: ${userSockets.size}`);
+    }
     userSockets.delete(socket.userId);
   });
 });

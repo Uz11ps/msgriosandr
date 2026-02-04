@@ -1,0 +1,50 @@
+platform :ios, '15.0'
+use_frameworks!
+
+target 'Runner' do
+  # Socket.IO для real-time коммуникации
+  pod 'Socket.IO-Client-Swift', '~> 16.0'
+  
+  # Firebase (минимальный набор для начала)
+  pod 'FirebaseCore'
+  pod 'FirebaseAuth'
+  
+  # Для загрузки изображений
+  pod 'Kingfisher', '~> 7.0'
+  
+  # Agora RTC можно добавить позже, когда основное будет работать
+  # pod 'AgoraRtcEngine_iOS', '~> 4.0'
+  
+  target 'RunnerTests' do
+    inherit! :search_paths
+  end
+end
+
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+      config.build_settings['SWIFT_VERSION'] = '5.0'
+      config.build_settings['ENABLE_BITCODE'] = 'NO'
+      
+      # Исправление ошибок с double-quoted includes в framework headers
+      config.build_settings['CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER'] = 'NO'
+      config.build_settings['CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES'] = 'YES'
+      
+      # Исправление для Swift 6 (Kingfisher)
+      config.build_settings['SWIFT_LANGUAGE_VERSION'] = '5.0'
+      config.build_settings['SWIFT_SUPPRESS_WARNINGS'] = 'YES'
+      
+      # Подавление deprecated warnings для Starscream
+      config.build_settings['GCC_WARN_ABOUT_DEPRECATED_FUNCTIONS'] = 'NO'
+      
+      # Добавляем флаги компилятора для подавления ошибок
+      existing_cflags = config.build_settings['OTHER_CFLAGS'] || []
+      existing_cflags = [existing_cflags] unless existing_cflags.is_a?(Array)
+      config.build_settings['OTHER_CFLAGS'] = existing_cflags + [
+        '-Wno-error=quoted-include-in-framework-header',
+        '-Wno-quoted-include-in-framework-header'
+      ]
+    end
+  end
+end
